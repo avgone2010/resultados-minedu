@@ -2,16 +2,11 @@ import streamlit as st
 import pandas as pd
 import fitz  # PyMuPDF
 import os
-import re
 from datetime import datetime
 from io import BytesIO
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload, MediaIoBaseDownload
 
 ADMIN_PASSWORD = "admin2026"
 DATA_FILE = "datos_minedu.parquet"
-SCOPES = ["https://googleapis.com"]
 
 def aplicar_estilos():
     st.markdown("""
@@ -58,59 +53,14 @@ def aplicar_estilos():
     </style>
     """, unsafe_allow_html=True)
 
-def _conectar_drive():
-    """Conecta a Google Drive si los secretos están configurados en Streamlit Cloud."""
-    if "gcp_service_account" not in st.secrets or "drive_folder_id" not in st.secrets:
-        return None, None
-    creds = service_account.Credentials.from_service_account_info(
-        st.secrets["gcp_service_account"], scopes=SCOPES
-    )
-    service = build("drive", "v3", credentials=creds)
-    return service, st.secrets["drive_folder_id"]
-
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(show_spinner=False)
 def cargar_base_datos():
-    """Lee la base de datos desde Google Drive (con caché de 5 min) o desde local."""
-    service, folder_id = _conectar_drive()
-    if service and folder_id:
-        query = f"name='{DATA_FILE}' and '{folder_id}' in parents and trashed=false"
-        res = service.files().list(q=query, fields="files(id)").execute()
-        files = res.get("files", [])
-        if files:
-            request = service.files().get_media(fileId=files[0]["id"])
-            buffer = BytesIO()
-            downloader = MediaIoBaseDownload(buffer, request)
-            done = False
-            while not done:
-                _, done = downloader.next_chunk()
-            buffer.seek(0)
-            return pd.read_parquet(buffer)
-            
     if os.path.exists(DATA_FILE):
         return pd.read_parquet(DATA_FILE)
     return pd.DataFrame()
 
 def guardar_base_datos(df):
-    """Guarda el archivo consolidado en Google Drive y limpia la caché."""
-    service, folder_id = _conectar_drive()
-    if service and folder_id:
-        buffer = BytesIO()
-        df.to_parquet(buffer, index=False)
-        buffer.seek(0)
-        media = MediaIoBaseUpload(buffer, mimetype="application/octet-stream", resumable=True)
-        
-        query = f"name='{DATA_FILE}' and '{folder_id}' in parents and trashed=false"
-        res = service.files().list(q=query, fields="files(id)").execute()
-        files = res.get("files", [])
-        
-        if files:
-            service.files().update(fileId=files[0]["id"], media_body=media).execute()
-        else:
-            metadata = {"name": DATA_FILE, "parents": [folder_id]}
-            service.files().create(body=metadata, media_body=media).execute()
-    else:
-        df.to_parquet(DATA_FILE, index=False)
-        
+    df.to_parquet(DATA_FILE, index=False)
     st.cache_data.clear()
 
 def extraer_datos_pdf(uploaded_file):
