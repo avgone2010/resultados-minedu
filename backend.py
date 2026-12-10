@@ -5,9 +5,13 @@ import os
 import re
 from datetime import datetime
 from io import BytesIO
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload, MediaIoBaseDownload
 
 ADMIN_PASSWORD = "admin2026"
 DATA_FILE = "datos_minedu.parquet"
+SCOPES = ["https://googleapis.com"]
 
 def aplicar_estilos():
     st.markdown("""
@@ -54,8 +58,62 @@ def aplicar_estilos():
     </style>
     """, unsafe_allow_html=True)
 
+def _conectar_drive():
+    """Conecta a Google Drive si los secretos están configurados en Streamlit Cloud."""
+    if "gcp_service_account" not in st.secrets or "drive_folder_id" not in st.secrets:
+        return None, None
+    creds = service_account.Credentials.from_service_account_info(
+        st.secrets["gcp_service_account"], scopes=SCOPES
+    )
+    service = build("drive", "v3", credentials=creds)
+    return service, st.secrets["drive_folder_id"]
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cargar_base_datos():
+    """Lee la base de datos desde Google Drive (con caché de 5 min) o desde local."""
+    service, folder_id = _conectar_drive()
+    if service and folder_id:
+        query = f"name='{DATA_FILE}' and '{folder_id}' in parents and trashed=false"
+        res = service.files().list(q=query, fields="files(id)").execute()
+        files = res.get("files", [])
+        if files:
+            request = service.files().get_media(fileId=files[0]["id"])
+            buffer = BytesIO()
+            downloader = MediaIoBaseDownload(buffer, request)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+            buffer.seek(0)
+            return pd.read_parquet(buffer)
+            
+    if os.path.exists(DATA_FILE):
+        return pd.read_parquet(DATA_FILE)
+    return pd.DataFrame()
+
+def guardar_base_datos(df):
+    """Guarda el archivo consolidado en Google Drive y limpia la caché."""
+    service, folder_id = _conectar_drive()
+    if service and folder_id:
+        buffer = BytesIO()
+        df.to_parquet(buffer, index=False)
+        buffer.seek(0)
+        media = MediaIoBaseUpload(buffer, mimetype="application/octet-stream", resumable=True)
+        
+        query = f"name='{DATA_FILE}' and '{folder_id}' in parents and trashed=false"
+        res = service.files().list(q=query, fields="files(id)").execute()
+        files = res.get("files", [])
+        
+        if files:
+            service.files().update(fileId=files[0]["id"], media_body=media).execute()
+        else:
+            metadata = {"name": DATA_FILE, "parents": [folder_id]}
+            service.files().create(body=metadata, media_body=media).execute()
+    else:
+        df.to_parquet(DATA_FILE, index=False)
+        
+    st.cache_data.clear()
+
 def extraer_datos_pdf(uploaded_file):
-    """Extrae registros con tolerancia vertical de 5px para no cortar palabras con tilde como SUPERÓ."""
     registros = []
     doc = fitz.open(stream=uploaded_file.read(), filetype="pdf")
     
@@ -64,13 +122,11 @@ def extraer_datos_pdf(uploaded_file):
         if not words:
             continue
             
-        # Ordenar por posición vertical y horizontal
         words.sort(key=lambda w: (w[1], w[0]))
         filas = []
         fila_actual = []
         y_ref = None
         
-        # Tolerancia de 5.0 puntos para que las letras con tilde (Ó) queden en la misma fila
         for w in words:
             if y_ref is None or abs(w[1] - y_ref) <= 5.0:
                 fila_actual.append(w)
@@ -143,7 +199,6 @@ def extraer_datos_pdf(uploaded_file):
                 
             cond_raw = " ".join(resto[idx_escala + 3:]).upper()
             
-            # Normalización exacta de la condición
             if "NO SUPER" in cond_raw:
                 condicion = "NO SUPERÓ PUNTAJE MÍNIMO"
             elif "SUPER" in cond_raw:
@@ -170,14 +225,6 @@ def extraer_datos_pdf(uploaded_file):
             })
             
     return pd.DataFrame(registros)
-
-def cargar_base_datos():
-    if os.path.exists(DATA_FILE):
-        return pd.read_parquet(DATA_FILE)
-    return pd.DataFrame()
-
-def guardar_base_datos(df):
-    df.to_parquet(DATA_FILE, index=False)
 
 def exportar_excel(df):
     output = BytesIO()
